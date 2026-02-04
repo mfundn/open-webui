@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import copy
 import hashlib
@@ -74,6 +75,7 @@ from open_webui.utils.misc import parse_duration
 from open_webui.utils.auth import get_password_hash, create_token
 from open_webui.utils.webhook import post_webhook
 from open_webui.utils.groups import apply_default_group_assignment
+from open_webui.utils.redis import get_redis_client
 
 from mcp.shared.auth import (
     OAuthClientMetadata as MCPOAuthClientMetadata,
@@ -957,10 +959,12 @@ class OAuthManager:
     ):
         """
         Get a valid OAuth token for the user, automatically refreshing if needed.
+        Uses distributed locking via Redis to prevent race conditions when multiple
+        workers attempt to refresh the same token simultaneously.
 
         Args:
             user_id: The user ID
-            provider: Optional provider name. If None, gets the most recent session.
+            session_id: The OAuth session ID
             force_refresh: Force token refresh even if current token appears valid
 
         Returns:
@@ -975,23 +979,120 @@ class OAuthManager:
                 )
                 return None
 
-            if force_refresh or datetime.now() + timedelta(
+            needs_refresh = force_refresh or datetime.now() + timedelta(
                 minutes=5
-            ) >= datetime.fromtimestamp(session.expires_at):
-                log.debug(
-                    f"Token refresh needed for user {user_id}, provider {session.provider}"
-                )
-                refreshed_token = await self._refresh_token(session)
-                if refreshed_token:
-                    return refreshed_token
-                else:
-                    log.warning(
-                        f"Token refresh failed for user {user_id}, provider {session.provider}, deleting session {session.id}"
-                    )
-                    OAuthSessions.delete_session_by_id(session.id)
+            ) >= datetime.fromtimestamp(session.expires_at)
 
+            if not needs_refresh:
+                return session.token
+
+            log.debug(
+                f"Token refresh needed for user {user_id}, provider {session.provider}"
+            )
+
+            # Use Redis distributed lock to prevent race conditions
+            redis_client = get_redis_client(async_mode=True)
+            lock_key = f"oauth_refresh_lock:{session_id}"
+            lock_acquired = False
+            max_retries = 3
+            retry_delay = 1  # seconds
+
+            if redis_client:
+                try:
+                    # Try to acquire lock with 30 second expiry
+                    lock_acquired = await redis_client.set(
+                        lock_key, "1", nx=True, ex=30
+                    )
+                except Exception as e:
+                    log.warning(f"Failed to acquire Redis lock for token refresh: {e}")
+                    # Continue without lock if Redis is unavailable
+
+            if redis_client and not lock_acquired:
+                # Another worker is refreshing, wait and retry to get the updated token
+                for attempt in range(max_retries):
+                    await asyncio.sleep(retry_delay)
+                    # Re-fetch session to see if another worker updated it
+                    session = OAuthSessions.get_session_by_id_and_user_id(
+                        session_id, user_id
+                    )
+                    if session:
+                        # Check if token was refreshed by another worker
+                        if datetime.now() + timedelta(
+                            minutes=5
+                        ) < datetime.fromtimestamp(session.expires_at):
+                            log.debug(
+                                f"Token was refreshed by another worker for user {user_id}"
+                            )
+                            return session.token
+                    else:
+                        # Session was deleted, return None
+                        log.warning(
+                            f"OAuth session {session_id} was deleted during refresh wait"
+                        )
+                        return None
+
+                # After retries, try to get lock again or proceed without it
+                try:
+                    lock_acquired = await redis_client.set(
+                        lock_key, "1", nx=True, ex=30
+                    )
+                except Exception:
+                    pass
+
+            try:
+                # Re-fetch session in case it was updated while waiting for lock
+                session = OAuthSessions.get_session_by_id_and_user_id(
+                    session_id, user_id
+                )
+                if not session:
+                    log.warning(
+                        f"OAuth session {session_id} no longer exists for user {user_id}"
+                    )
                     return None
-            return session.token
+
+                # Check again if refresh is still needed
+                if not force_refresh and datetime.now() + timedelta(
+                    minutes=5
+                ) < datetime.fromtimestamp(session.expires_at):
+                    log.debug(
+                        f"Token was already refreshed for user {user_id}, using cached token"
+                    )
+                    return session.token
+
+                # Perform token refresh with retry logic
+                refreshed_token = None
+                last_error = None
+
+                for attempt in range(max_retries):
+                    try:
+                        refreshed_token = await self._refresh_token(session)
+                        if refreshed_token:
+                            return refreshed_token
+                    except Exception as e:
+                        last_error = e
+                        log.warning(
+                            f"Token refresh attempt {attempt + 1}/{max_retries} failed for user {user_id}: {e}"
+                        )
+
+                    if attempt < max_retries - 1:
+                        await asyncio.sleep(retry_delay * (attempt + 1))
+
+                # All retries failed
+                log.warning(
+                    f"Token refresh failed after {max_retries} attempts for user {user_id}, "
+                    f"provider {session.provider}, deleting session {session.id}. "
+                    f"Last error: {last_error}"
+                )
+                OAuthSessions.delete_session_by_id(session.id)
+                return None
+
+            finally:
+                # Release the lock
+                if redis_client and lock_acquired:
+                    try:
+                        await redis_client.delete(lock_key)
+                    except Exception as e:
+                        log.warning(f"Failed to release Redis lock: {e}")
 
         except Exception as e:
             log.error(f"Error getting OAuth token for user {user_id}: {e}")
